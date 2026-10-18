@@ -79,11 +79,13 @@ type 2 keyboard and a mouse, and the disk as SCSI target 0. Put the disk
 TME_MODULE_PATH=/path/to/inst/lib /path/to/inst/bin/tmesh SUN2-SUNOS11
 ```
 
-Log in as `root` (no password). For SunWindows:
+Log in as `root` (no password) and type `suntools` for SunWindows. The
+SunWindows programs live in `/usr/suntool`, which root's path on the original
+disk image lacks; add it once, and every later login (and every Shell Tool) has
+it:
 
 ```
-set path=($path /usr/suntool)
-suntools
+echo 'set path=($path /usr/suntool)' >> /.cshrc
 ```
 
 Hold the right button on the background for the Root Mgr menu. Ctrl+Shift+Alt

@@ -44,9 +44,11 @@ STEP BY STEP
 SUNWINDOWS (suntools)
 ---------------------
 
-1. As root, type
-     set path=($path /usr/suntool)
-     suntools
+1. As root, type   suntools
+   If it says "Command not found", root's path lacks /usr/suntool on
+   this disk; add it once with
+     echo 'set path=($path /usr/suntool)' >> /.cshrc
+   and log in again.
    In about 30 seconds the screen fills with a gray pattern and an
    arrow. A white strip with the console stays at the bottom.
 

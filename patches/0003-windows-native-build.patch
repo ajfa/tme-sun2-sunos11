@@ -1,0 +1,401 @@
+Build tme natively on Windows with MSYS2 MINGW64
+
+- configure: accept mingw/msys hosts instead of refusing them.
+- libtme/event.c: a poll(2) for Windows, where poll() doesn't exist for
+  files, pipes or consoles: disk files are always ready, pipes when they
+  hold data or are closed, consoles when they have pending input.
+- tme/win32-compat.h: fmemopen(3), pread(2), pwrite(2), random(3) and
+  srandom(3), which Windows lacks.
+- tmesh: open files in binary mode, and log to NUL instead of /dev/null.
+- posix-serial: Windows calls take HANDLEs, not file descriptors; a
+  device that isn't a serial port (a pipe, a file, a console) is not an
+  error, and the configuration no longer returns with the mutex held.
+- O_NONBLOCK, SIGPIPE and inet_ntop/inet_pton: guarded for Windows.
+
+Build with --disable-shared, so all modules are preloaded into
+tmesh.exe.  Checked on Windows 11: SunOS 1.1 boots to multi-user, logs
+in on the serial console and on the GTK bwtwo display, and a file
+written to disk compares equal.
+
+--- a/configure
++++ b/configure
+@@ -5530,7 +5530,12 @@
+ #   SETCAP="setcap cap_sys_nice,cap_net_admin,cap_net_raw+ep"
+    ;;
+ mingw* | msys*)
+-   as_fn_error $? "native Windows is not supported; build under Cygwin instead" "$LINENO" 5
++
++printf "%s\n" "#define TARGET_WIN32 1" >>confdefs.h
++
++   CPPFLAGS="${CPPFLAGS-} -DWIN32_LEAN_AND_MEAN -D_GNU_SOURCE"
++   WIN32=yes
++   SETCAP="true"
+    ;;
+ cygwin*)
+    WIN32=cygwin
+--- a/configure.ac
++++ b/configure.ac
+@@ -104,7 +104,10 @@
+ #   SETCAP="setcap cap_sys_nice,cap_net_admin,cap_net_raw+ep"
+    ;;
+ mingw* | msys*)
+-   AC_MSG_ERROR([native Windows is not supported; build under Cygwin instead])
++   AC_DEFINE([TARGET_WIN32], [1], [Are we running WIN32?])
++   CPPFLAGS="${CPPFLAGS-} -DWIN32_LEAN_AND_MEAN -D_GNU_SOURCE"
++   WIN32=yes
++   SETCAP="true"
+    ;;
+ cygwin*)   
+    WIN32=cygwin
+--- a/host/display/gtk/gtk-display.c
++++ b/host/display/gtk/gtk-display.c
+@@ -689,7 +689,9 @@
+ 	  screen->tme_gtk_screen_record_height,
+ 	  TME_GTK_RECORD_FPS,
+ 	  name);
++#ifdef SIGPIPE
+   signal(SIGPIPE, SIG_IGN);
++#endif
+   screen->tme_gtk_screen_record = popen(command, "w");
+   tme_free(command);
+   if (screen->tme_gtk_screen_record == NULL) {
+--- a/host/posix-serial.c
++++ b/host/posix-serial.c
+@@ -41,6 +41,12 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <stdio.h>
++#ifdef WIN32
++#include <windows.h>
++#include <io.h>
++#undef TME_EVENT_HANDLE
++#define TME_EVENT_HANDLE(hand) ((HANDLE) _get_osfhandle(hand))
++#endif
+ #ifndef WIN32
+ #include <termios.h>
+ #include <sys/ioctl.h>
+@@ -639,7 +645,9 @@
+       tme_log(&element->tme_element_log_handle, 0, TME_OK,
+ 	      (&element->tme_element_log_handle,
+ 	       "GetCommState failed with error %d.", GetLastError()));
+-      return (2);
++
++      /* not a serial port, so there is nothing to configure: */
++      continue;
+     }
+     
+     //  Fill in some DCB values and set the com state: 
+@@ -1191,10 +1199,11 @@
+ 	     timeouts.WriteTotalTimeoutConstant));
+   } else {
+       //  Handle the error.
++      /* not a serial port (a pipe, a file or a console), so there
++	 are no timeouts to set: */
+       tme_log(&element->tme_element_log_handle, 0, TME_OK,
+ 	      (&element->tme_element_log_handle,
+ 	       "GetCommTimeout failed with error %d.", GetLastError()));
+-      return (2);
+   }    
+ #endif
+   serial->tme_posix_serial_emulate_break = emulate_break;
+--- a/host/posix-tape.c
++++ b/host/posix-tape.c
+@@ -46,6 +46,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
++#include <tme/win32-compat.h>
+ #ifdef HAVE_STDARG_H
+ #include <stdarg.h>
+ #else  /* HAVE_STDARG_H */
+--- a/lib/compat.h
++++ b/lib/compat.h
+@@ -57,11 +57,11 @@
+ int daemon(int nochdir, int noclose);
+ #endif
+ 
+-#ifndef HAVE_INET_NTOP
++#if !defined(HAVE_INET_NTOP) && !defined(WIN32)
+ const char * inet_ntop(int af, const void *src, char *dst, socklen_t size);
+ #endif
+ 
+-#ifndef HAVE_INET_PTON
++#if !defined(HAVE_INET_PTON) && !defined(WIN32)
+ int inet_pton(int af, const char *src, void *dst);
+ #endif
+ 
+--- a/lib/inet_ntop.c
++++ b/lib/inet_ntop.c
+@@ -1,3 +1,4 @@
++#ifndef WIN32
+ /*
+  *  OpenVPN -- An application to securely tunnel IP networks
+  *             over a single UDP port, with support for SSL/TLS-based
+@@ -74,3 +75,5 @@
+ #endif
+ 
+ #endif
++
++#endif /* !WIN32 */
+--- a/lib/inet_pton.c
++++ b/lib/inet_pton.c
+@@ -1,3 +1,4 @@
++#ifndef WIN32
+ /*
+  *  OpenVPN -- An application to securely tunnel IP networks
+  *             over a single UDP port, with support for SSL/TLS-based
+@@ -77,3 +78,5 @@
+ #endif
+ 
+ #endif
++
++#endif /* !WIN32 */
+--- a/libtme/event.c
++++ b/libtme/event.c
+@@ -34,7 +34,77 @@
+ /* includes: */
+ #include <tme/event.h>
+ #include <tme/misc.h>
++#ifdef WIN32
++#include <windows.h>
++#include <io.h>
++#define pollfd _tme_pollfd
++#define poll _tme_poll
++struct pollfd { int fd; short events; short revents; };
++#define POLLIN		0x001
++#define POLLPRI		0x002
++#define POLLOUT		0x004
++#define POLLERR		0x008
++#define POLLHUP		0x010
++#define POLLNVAL	0x020
++
++/* Windows has no poll(2) for files, pipes or consoles.  disk files
++   are always ready; pipes are readable when they hold data or are
++   closed; consoles when they have pending input.  without any of
++   those, sleep in small steps until the timeout: */
++static int
++_tme_poll(struct pollfd *fds, int nfds, int timeout)
++{
++  DWORD start, avail, events;
++  HANDLE handle;
++  int i, ready;
++
++  start = GetTickCount();
++  for (;;) {
++    ready = 0;
++    for (i = 0; i < nfds; i++) {
++      fds[i].revents = 0;
++      handle = (HANDLE) _get_osfhandle(fds[i].fd);
++      if (handle == INVALID_HANDLE_VALUE) {
++	fds[i].revents = POLLNVAL;
++      }
++      else {
++	switch (GetFileType(handle)) {
++	case FILE_TYPE_PIPE:
++	  if (!PeekNamedPipe(handle, NULL, 0, NULL, &avail, NULL)) {
++	    fds[i].revents |= (fds[i].events & POLLIN) ? POLLHUP : 0;
++	  }
++	  else if (avail > 0) {
++	    fds[i].revents |= fds[i].events & POLLIN;
++	  }
++	  fds[i].revents |= fds[i].events & POLLOUT;
++	  break;
++	case FILE_TYPE_CHAR:
++	  if (!GetNumberOfConsoleInputEvents(handle, &events)
++	      || events > 0) {
++	    fds[i].revents |= fds[i].events & POLLIN;
++	  }
++	  fds[i].revents |= fds[i].events & POLLOUT;
++	  break;
++	default:
++	  fds[i].revents = fds[i].events & (POLLIN | POLLOUT);
++	  break;
++	}
++      }
++      if (fds[i].revents != 0) {
++	ready++;
++      }
++    }
++    if (ready > 0
++	|| timeout == 0
++	|| (timeout > 0 && GetTickCount() - start >= (DWORD) timeout)) {
++      return (ready);
++    }
++    Sleep(1);
++  }
++}
++#else  /* !WIN32 */
+ #include <poll.h>
++#endif /* !WIN32 */
+ #include <errno.h>
+ 
+ /* an event set: */
+--- a/libtme/module.c
++++ b/libtme/module.c
+@@ -33,6 +33,7 @@
+  * POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include <tme/win32-compat.h>
+ #include <tme/common.h>
+ _TME_RCSID("$Id: module.c,v 1.10 2010/06/05 19:04:42 fredette Exp $");
+ 
+--- a/machine/sun/sun-idprom.c
++++ b/machine/sun/sun-idprom.c
+@@ -40,6 +40,7 @@
+ #include <time.h>
+ #include <fcntl.h>
+ #include <unistd.h>
++#include <tme/win32-compat.h>
+ 
+ /* mapping from machine name to Sun code name.  a leading asterisk
+    marks the name used for a code name in a banner, after which the
+--- a/machine/sun/tme-sun-idprom.c
++++ b/machine/sun/tme-sun-idprom.c
+@@ -47,6 +47,7 @@
+ #include <time.h>
+ #include <unistd.h>
+ #include "sun-idprom.h"
++#include <tme/win32-compat.h>
+ 
+ /* this appends to a fixed-size string buffer: */
+ static void
+--- a/serial/serial-kb.c
++++ b/serial/serial-kb.c
+@@ -33,6 +33,7 @@
+  * POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include <tme/win32-compat.h>
+ #include <tme/common.h>
+ _TME_RCSID("$Id: serial-kb.c,v 1.7 2007/01/21 15:45:01 fredette Exp $");
+ 
+--- a/tme/threads.h
++++ b/tme/threads.h
+@@ -87,6 +87,9 @@
+ #define TME_FILE_RO		O_RDONLY
+ #define TME_FILE_WO		O_WRONLY
+ #define TME_FILE_RW		O_RDWR
++#ifndef O_NONBLOCK
++#define O_NONBLOCK		0
++#endif
+ #define TME_FILE_NB		O_NONBLOCK
+ #define TME_THREAD_HANDLE(hand) hand
+ #define TME_EVENT_HANDLE(hand) hand
+--- a/tmesh/tmesh.c
++++ b/tmesh/tmesh.c
+@@ -33,6 +33,10 @@
+  * POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#ifdef WIN32
++#include <fcntl.h>
++#include <stdlib.h>
++#endif
+ #include <tme/common.h>
+ _TME_RCSID("$Id: tmesh.c,v 1.4 2009/08/30 17:06:38 fredette Exp $");
+ 
+@@ -316,9 +320,6 @@
+ 
+   /* try to open the file: */
+   input->_tmesh_input_handle =
+-#ifdef WIN32
+-    (io_old==NULL) ? (tme_win32_open(io_new->tmesh_io_name, TME_FILE_RO, FILE_ATTRIBUTE_NORMAL, 0)) :
+-#endif
+     (tme_thread_open(io_new->tmesh_io_name, TME_FILE_RO));
+   
+   /* if the open failed: */
+@@ -817,8 +818,18 @@
+   /* check our command line: */
+   usage = FALSE;
+   initial_config_filename = NULL;
++#ifdef WIN32
++  log_filename = "NUL";
++#else
+   log_filename = "/dev/null";
++#endif
+   interactive = TRUE;
++
++#ifdef WIN32
++  /* open files in binary mode, or disk and ROM images get their CR/LF
++     bytes translated: */
++  _set_fmode(_O_BINARY);
++#endif
+   if ((argv0 = strrchr(argv[0], '/')) == NULL) argv0 = argv[0]; else argv0++;
+   for (arg_i = 1;
+        (arg_i < argc
+--- a/tools/tme-sunlabel.c
++++ b/tools/tme-sunlabel.c
+@@ -55,6 +55,8 @@
+ #include <sys/stat.h>
+ #include <fcntl.h>
+ #include <unistd.h>
++#include "../tme/win32-compat.h"
++
+ 
+ /* the size of a block, and of a Sun disk label: */
+ #define BLOCK_SIZE		(512)
+--- /dev/null
++++ b/tme/win32-compat.h
+@@ -0,0 +1,61 @@
++/* tme/win32-compat.h - POSIX functions that Windows lacks: */
++
++#ifndef _TME_WIN32_COMPAT_H
++#define _TME_WIN32_COMPAT_H
++
++#ifdef WIN32
++#include <windows.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <sys/types.h>
++
++/* pread(2) and pwrite(2), without their atomicity: */
++static ssize_t
++_tme_pread(int fd, void *buf, size_t count, off_t offset)
++{
++  if (lseek(fd, offset, SEEK_SET) == (off_t) -1) {
++    return (-1);
++  }
++  return (read(fd, buf, count));
++}
++static ssize_t
++_tme_pwrite(int fd, const void *buf, size_t count, off_t offset)
++{
++  if (lseek(fd, offset, SEEK_SET) == (off_t) -1) {
++    return (-1);
++  }
++  return (write(fd, buf, count));
++}
++#define pread _tme_pread
++#define pwrite _tme_pwrite
++
++/* random(3) and srandom(3): */
++#define random() ((((long) rand()) << 16) ^ rand())
++#define srandom(seed) srand(seed)
++
++/* Windows has no fmemopen(3).  only reading is needed, so copy the
++   buffer into a temporary file that is deleted when it is closed: */
++static FILE *
++_tme_fmemopen(void *buf, size_t size, const char *mode)
++{
++  char dir[MAX_PATH], name[MAX_PATH];
++  FILE *file;
++
++  (void) mode;
++  if (GetTempPathA(sizeof(dir), dir) == 0
++      || GetTempFileNameA(dir, "tme", 0, name) == 0
++      || (file = fopen(name, "w+bTD")) == NULL) {
++    return (NULL);
++  }
++  if (fwrite(buf, 1, size, file) != size) {
++    fclose(file);
++    return (NULL);
++  }
++  rewind(file);
++  return (file);
++}
++#define fmemopen _tme_fmemopen
++#endif /* WIN32 */
++
++#endif /* !_TME_WIN32_COMPAT_H */

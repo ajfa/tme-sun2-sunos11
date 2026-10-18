@@ -1,0 +1,28 @@
+mainbus0: tme/machine/sun2 multibus my-sun2-idprom.bin
+cpu0 at mainbus0: tme/ic/m68010
+obio0 at mainbus0 obio: tme/generic/bus size 8MB
+obmem0 at mainbus0 obmem: tme/generic/bus size 16MB
+ram0 at obmem0 addr 0x0: tme/host/posix/memory ram 4MB
+rom0 at obmem0 addr 0xef0000: tme/host/posix/memory rom sun2-multi-rev-R.bin
+rom0 at obmem0 addr 0xef8000
+clock0 at obio0 addr 0x2800: tme/machine/sun2/clock
+tod0 at obio0 addr 0x3800: tme/machine/sun2/tod
+zs0 at obio0 addr 0x2000 ipl 6: tme/machine/sun2/zs
+mbio0 at mainbus0 mbio: tme/generic/bus size 8MB
+mbmem0: tme/generic/bus size 8MB
+mainbus0 mbmem at mbmem0 addr 0x00000
+sc0 at mbmem0 addr 0x80000 ipl 2: tme/bus/multibus/sun-sc
+scsibus0 at sc0: tme/scsi/bus
+bwtwo0 at obmem0 addr 0x700000 ipl 4: tme/machine/sun2/bwtwo type multibus
+zs1 at obmem0 addr 0x780000 ipl 6: tme/machine/sun2/zs
+kbd0 at zs1 channel A: tme/serial/keyboard type sun-type-2 macros my-sun-macros.txt map sun-keyboards.txt rate 20
+ms0 at zs1 channel B: tme/serial/mouse type mousesystems-5
+display0: tme/host/gtk/display
+display0 at bwtwo0
+display0 at kbd0
+display0 at ms0
+sd0 at scsibus0: tme/scsi/disk id 0 type acb4000
+disk0 at sd0: tme/host/posix/disk file sunos11-disk.img
+st0 at scsibus0: tme/scsi/tape id 4 type emulex-mt02
+tape0 at st0: tme/host/posix/tape
+command mainbus0 power up

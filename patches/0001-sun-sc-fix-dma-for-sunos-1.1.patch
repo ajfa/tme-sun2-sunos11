@@ -1,0 +1,81 @@
+sun-sc: fix Multibus DMA for SunOS 1.1
+
+SunOS 1.1 loads the sc DMA address register with full DVMA virtual
+addresses (0xf0xxxx). The Multibus has only 20 address lines, so mask
+the address the card drives on the bus to 20 bits.
+
+The non-fast-TLB path also pointed the SCSI DMA at
+TME_EMULATOR_OFF_UNDEF + address instead of the internal DMA buffer,
+which crashed tmesh in _tme_scsi_bus_cycle().
+
+Tested on tme-rp 1.0.0: SunOS 1.1, 2.0, 3.2 and 4.0.3 boot to
+multi-user, and a file copy and compare on disk works.
+
+--- a/bus/multibus/sun-sc.c
++++ b/bus/multibus/sun-sc.c
+@@ -100,6 +100,11 @@
+ #define TME_SUN_SC_ICR_PUT(sun_sc, icr)	\
+   TME_SUN_SC_REG16_PUT(sun_sc, TME_SUN_SC_REG_ICR, icr)
+ 
++/* the Multibus has only 20 address lines, so the card drives only
++   the low 20 bits of its DMA address register.  SunOS 1.1 loads the
++   register with full DVMA virtual addresses (0xf0xxxx): */
++#define TME_SUN_SC_DMA_BUS_ADDRESS(address)	((address) & 0xfffff)
++
+ /* the size of the cycle callout ring buffer: */
+ #define TME_SUN_SC_CYCLE_RING_SIZE	(4)
+ 
+@@ -564,7 +569,7 @@
+ 	    ? ((*conn_bus->tme_bus_tlb_fill)
+ 	       (conn_bus,
+ 		&tlb_local,
+-		address,
++		TME_SUN_SC_DMA_BUS_ADDRESS(address),
+ 		cycle_type))
+ 	    : TME_OK);
+ 	
+@@ -587,7 +592,7 @@
+ 	/* get the number of bytes available in this TLB entry: */
+ 	avail
+ 	  = ((tlb->tme_bus_tlb_addr_last
+-	      - address)
++	      - TME_SUN_SC_DMA_BUS_ADDRESS(address))
+ 	     + 1);
+ 	if (avail == 0
+ 	    || avail > resid) {
+@@ -618,7 +623,7 @@
+ 	  /* do the SCSI DMA sequence with the TLB fast transfer
+              buffer: */
+ 	  sun_sc_cycle->tme_sun_sc_cycle_dma.tme_scsi_dma_in
+-	    = emulator_off + address;
++	    = emulator_off + TME_SUN_SC_DMA_BUS_ADDRESS(address);
+ 	}
+ 
+ 	/* otherwise, this TLB entry does not allow fast transfers: */
+@@ -631,7 +636,7 @@
+ 					   /* XXX FIXME this is not thread-safe: */
+ 					   tlb,
+ 					   TME_BUS_CYCLE_READ,
+-					   address,
++					   TME_SUN_SC_DMA_BUS_ADDRESS(address),
+ 					   (icr
+ 					    & TME_SUN_SC_ICR_WORD_MODE));
+ 	    assert (rc == TME_OK);
+@@ -639,7 +644,7 @@
+ 
+ 	  /* do the SCSI DMA sequence with our internal DMA buffer: */
+ 	  sun_sc_cycle->tme_sun_sc_cycle_dma.tme_scsi_dma_in
+-	    = emulator_off + address;
++	    = &sun_sc->tme_sun_sc_int_dma[0];
+ 	  avail
+ 	    = ((icr
+ 		& TME_SUN_SC_ICR_WORD_MODE)
+@@ -1375,7 +1380,7 @@
+ 				       /* XXX FIXME this is not thread-safe: */
+ 				       tlb,
+ 				       TME_BUS_CYCLE_WRITE,
+-				       address,
++				       TME_SUN_SC_DMA_BUS_ADDRESS(address),
+ 				       (icr_old
+ 					& TME_SUN_SC_ICR_WORD_MODE));
+ 	assert (rc == TME_OK);

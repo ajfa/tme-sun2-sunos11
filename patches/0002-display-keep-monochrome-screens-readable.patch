@@ -1,0 +1,190 @@
+display: keep monochrome screens readable at any host resolution
+
+The default scaling halved the emulated framebuffer whenever it covered
+70% or more of the host's work area.  Halving drops every other row and
+column, which makes 1-bit text (bwtwo) unreadable.
+
+- never pick the half scale automatically; double only when the doubled
+  framebuffer fits.
+- make the GTK window resizable, open it at the framebuffer's size
+  fitted into the monitor's work area, and paint the framebuffer scaled
+  to the window: whole-number scales pixel for pixel, smaller ones with
+  a smoothing filter, centered with the aspect ratio kept.
+
+Checked in Xvfb at 800x600, 1024x768, 1366x768, 1920x1080 and 2560x1440,
+and with the window resized by hand.
+
+--- a/host/display/display.c
++++ b/host/display/display.c
+@@ -433,12 +433,16 @@
+       ( display->tme_screen_width * screen-> tme_screen_scale *
+ 	display->tme_screen_height * screen-> tme_screen_scale );
+ 
+-    /* if this is at least 70%, halve the emulated framebuffer, else
+-       if this is 30% or less, double the emulated framebuffer: */
+-    if (percentage >= 70) {
+-      scale = TME_FB_XLAT_SCALE_HALF;
+-    }
+-    else if (percentage <= 30) {
++    /* never halve automatically: halving drops every other row and
++       column, which makes monochrome text unreadable.  a screen that
++       doesn't fit is scaled down smoothly by the display instead.
++       double the emulated framebuffer if it is 30% or less of the
++       host's screen and the doubled framebuffer still fits: */
++    if (percentage <= 30
++	&& (conn_fb_other->tme_fb_connection_width * 2
++	    <= display->tme_screen_width * screen->tme_screen_scale)
++	&& (conn_fb_other->tme_fb_connection_height * 2
++	    <= (display->tme_screen_height * screen->tme_screen_scale * 9) / 10)) {
+       scale = TME_FB_XLAT_SCALE_DOUBLE;
+     }
+     else {
+--- a/host/display/gtk/gtk-display.c
++++ b/host/display/gtk/gtk-display.c
+@@ -255,20 +255,55 @@
+    { _("RGB16_565"), G_CALLBACK(_tme_gtk_screen_format_rgb16_565) }
+   };
+ 
+-/* Screen-specific size request */
++/* Screen-specific size request.  the window opens at the
++   framebuffer's size, scaled down if needed to fit the host's work
++   area, and can then be resized; _tme_gtk_screen_draw scales the
++   framebuffer to whatever size the window has: */
+ static void _tme_gtk_screen_resize(struct tme_gtk_screen *screen) {
+   struct tme_fb_connection *conn_fb = screen->screen.tme_screen_fb;
++  struct tme_display *display = screen->screen.tme_screen_display;
+   int scale_factor = screen->screen.tme_screen_scale;
+-  
+-  /* set a minimum size.  the framebuffer is in device pixels, and the
+-     size request is in logical ones: */
++  int fb_width, fb_height, min_width, min_height;
++  int avail_width, avail_height, width, height;
++  GtkRequisition natural;
++  double fit;
++
++  /* the framebuffer is in device pixels, and sizes are in logical
++     ones: */
++  fb_width = (conn_fb->tme_fb_connection_width + scale_factor - 1) / scale_factor;
++  fb_height = (conn_fb->tme_fb_connection_height + scale_factor - 1) / scale_factor;
++  if (fb_width <= 0 || fb_height <= 0) {
++    return;
++  }
++
++  /* let the window shrink to a quarter of the framebuffer: */
++  min_width = TME_MAX(fb_width / 4, 1);
++  min_height = TME_MAX(fb_height / 4, 1);
+   gtk_widget_set_size_request(screen->tme_gtk_screen_gtkframe,
+-			      ((conn_fb->tme_fb_connection_width
+-				+ scale_factor - 1)
+-			       / scale_factor),
+-			      ((conn_fb->tme_fb_connection_height
+-				+ scale_factor - 1)
+-			       / scale_factor));
++			      min_width, min_height);
++
++  /* measure the menu and status bars around the framebuffer: */
++  gtk_widget_get_preferred_size(screen->tme_gtk_screen_vbox0, NULL, &natural);
++
++  /* leave room for the bars and the window decorations, and fit the
++     framebuffer into what's left, keeping its aspect ratio: */
++  avail_width = display->tme_screen_width - 16;
++  avail_height = (display->tme_screen_height
++		  - (natural.height - min_height)
++		  - 64);
++  fit = 1.0;
++  if (avail_width > 0 && avail_width < fb_width) {
++    fit = TME_MIN(fit, (double) avail_width / fb_width);
++  }
++  if (avail_height > 0 && avail_height < fb_height) {
++    fit = TME_MIN(fit, (double) avail_height / fb_height);
++  }
++  width = fb_width * fit;
++  height = fb_height * fit;
++
++  gtk_window_resize(GTK_WINDOW(screen->tme_gtk_screen_window),
++		    TME_MAX(width, natural.width),
++		    height + (natural.height - min_height));
+ }
+ 
+ /* Create a similar image surface to the screen's target surface (i.e., backing store) */
+@@ -838,6 +873,52 @@
+   return (EINVAL);
+ }
+ 
++/* this paints the framebuffer surface into the widget, scaled to fit
++   and centered.  whole-number scales are painted pixel for pixel;
++   smaller ones are filtered, so monochrome text stays readable: */
++static void
++_tme_gtk_screen_paint(GtkWidget *widget, cairo_t *cr, cairo_surface_t *surface)
++{
++  double device_scale_x, device_scale_y;
++  double surface_width, surface_height;
++  double widget_width, widget_height;
++  double scale;
++
++  if (surface == NULL
++      || cairo_surface_get_type(surface) != CAIRO_SURFACE_TYPE_IMAGE) {
++    return;
++  }
++  cairo_surface_get_device_scale(surface, &device_scale_x, &device_scale_y);
++  surface_width = cairo_image_surface_get_width(surface) / device_scale_x;
++  surface_height = cairo_image_surface_get_height(surface) / device_scale_y;
++  widget_width = gtk_widget_get_allocated_width(widget);
++  widget_height = gtk_widget_get_allocated_height(widget);
++  if (surface_width <= 0 || surface_height <= 0) {
++    return;
++  }
++
++  scale = TME_MIN(widget_width / surface_width, widget_height / surface_height);
++  if (scale >= 1) {
++    scale = (int) scale;
++  }
++
++  /* the area around the framebuffer: */
++  cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
++  cairo_paint(cr);
++
++  cairo_translate(cr,
++		  (int) ((widget_width - surface_width * scale) / 2),
++		  (int) ((widget_height - surface_height * scale) / 2));
++  cairo_scale(cr, scale, scale);
++  cairo_set_source_surface(cr, surface, 0, 0);
++  cairo_pattern_set_filter(cairo_get_source(cr),
++			   (scale >= 1
++			    ? CAIRO_FILTER_NEAREST
++			    : CAIRO_FILTER_GOOD));
++  cairo_rectangle(cr, 0, 0, surface_width, surface_height);
++  cairo_fill(cr);
++}
++
+ /* Redraw the screen from the surface. Note that the ::draw
+  * signal receives a ready-to-be-used cairo_t that is already
+  * clipped to only draw the exposed areas of the widget
+@@ -858,8 +939,7 @@
+   /* lock our mutex: */
+   tme_mutex_lock(&display->tme_display_mutex);
+ 
+-  cairo_set_source_surface(cr, screen->tme_gtk_screen_surface, 0, 0);
+-  cairo_paint(cr);
++  _tme_gtk_screen_paint(widget, cr, screen->tme_gtk_screen_surface);
+ 
+   /* unlock our mutex: */
+   tme_mutex_unlock(&display->tme_display_mutex);
+@@ -892,7 +972,7 @@
+   screen->tme_gtk_screen_window
+     = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+ 
+-  gtk_window_set_resizable(GTK_WINDOW(screen->tme_gtk_screen_window), FALSE);
++  gtk_window_set_resizable(GTK_WINDOW(screen->tme_gtk_screen_window), TRUE);
+ 
+   /* create the outer vertical packing box: */
+   screen->tme_gtk_screen_vbox0
+@@ -982,7 +1062,7 @@
+   /* pack the Gtkframe into the outer vertical packing box: */
+   gtk_box_pack_start(GTK_BOX(screen->tme_gtk_screen_vbox0), 
+ 		     screen->tme_gtk_screen_gtkframe,
+-		     FALSE, FALSE, 0);
++		     TRUE, TRUE, 0);
+ 
+   g_signal_connect(screen->tme_gtk_screen_gtkframe, "draw",
+ 		   G_CALLBACK(_tme_gtk_screen_draw), screen);

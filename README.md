@@ -97,3 +97,7 @@ other layouts some symbols arrive wrong.
 ## License
 
 BSD 4-clause, the same license as TME. See `LICENSE` and `NOTICE.md`.
+
+## AI assistance
+
+Written with the help of Claude (Anthropic).
